@@ -256,33 +256,36 @@ def handle_command(chat_id, user_name, text):
     send_message(chat_id, f"That needs your laptop — queued (ticket {tid}), will run once it's online.")
 
 
-def main():
-    print("Hermes Render bot started.")
-    offset = None
-    while True:
+# ---------- Webhook mode (Flask) — for Render's free Web Service tier ----------
+from flask import Flask, request, jsonify
+
+app = Flask(__name__)
+
+
+@app.get("/")
+def health():
+    # Hit by UptimeRobot (or similar) every few minutes to keep the free
+    # Render instance from spinning down after 15 min of inactivity.
+    return jsonify({"status": "ok", "service": "hermes-render-bot", "time": datetime.now().isoformat()})
+
+
+@app.post("/webhook")
+def webhook():
+    update = request.get_json(force=True, silent=True) or {}
+    msg = update.get("message")
+    if msg and "text" in msg:
+        chat_id = msg["chat"]["id"]
+        user_name = msg["from"].get("first_name", "")
+        text = msg["text"]
+        print(f"[{user_name}] {text}")
         try:
-            params = {"timeout": 30}
-            if offset is not None:
-                params["offset"] = offset
-            r = requests.get(f"{TG_API}/getUpdates", params=params, timeout=40)
-            data = r.json()
-            for update in data.get("result", []):
-                offset = update["update_id"] + 1
-                msg = update.get("message")
-                if not msg or "text" not in msg:
-                    continue
-                chat_id = msg["chat"]["id"]
-                user_name = msg["from"].get("first_name", "")
-                text = msg["text"]
-                print(f"[{user_name}] {text}")
-                try:
-                    handle_command(chat_id, user_name, text)
-                except Exception as e:
-                    send_message(chat_id, f"Error handling command: {e}")
+            handle_command(chat_id, user_name, text)
         except Exception as e:
-            print("poll loop error:", e)
-            time.sleep(5)
+            send_message(chat_id, f"Error handling command: {e}")
+    return jsonify({"ok": True})
 
 
 if __name__ == "__main__":
-    main()
+    port = int(os.environ.get("PORT", 10000))
+    print(f"Hermes Render bot (webhook mode) starting on port {port}")
+    app.run(host="0.0.0.0", port=port)
