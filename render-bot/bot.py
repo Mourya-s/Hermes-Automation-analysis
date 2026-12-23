@@ -66,7 +66,9 @@ box or local Hermes chat) when it's on."""
 
 def send_message(chat_id, text):
     try:
-        requests.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text[:4000]}, timeout=15)
+        r = requests.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text[:4000]}, timeout=15)
+        if r.status_code != 200:
+            print(f"send_message HTTP {r.status_code}: {r.text[:300]}")
     except Exception as e:
         print("send_message failed:", e)
 
@@ -275,6 +277,17 @@ def health():
     # Hit by UptimeRobot (or similar) every few minutes to keep the free
     # Render instance from spinning down after 15 min of inactivity.
     return jsonify({"status": "ok", "service": "hermes-render-bot", "time": datetime.now().isoformat()})
+
+
+@app.get("/debug-telegram-check")
+def debug_telegram_check():
+    # Temporary diagnostic endpoint - shows exactly what Telegram's getMe says
+    # about this bot token, without ever echoing the token itself.
+    try:
+        r = requests.get(f"{TG_API}/getMe", timeout=15)
+        return jsonify({"status_code": r.status_code, "body": r.json()})
+    except Exception as e:
+        return jsonify({"error": str(e)})
 
 
 @app.post("/webhook")
