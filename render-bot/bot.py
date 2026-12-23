@@ -26,17 +26,17 @@ from datetime import datetime
 
 import requests
 
-TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-KEKA_BASE_URL = os.environ.get("KEKA_BASE_URL", "https://diggibyte.keka.com")
-KEKA_TOKEN = os.environ.get("KEKA_TOKEN", "")
-KEKA_COOKIE = os.environ.get("KEKA_COOKIE", "")
+TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+KEKA_BASE_URL = os.environ.get("KEKA_BASE_URL", "https://diggibyte.keka.com").strip()
+KEKA_TOKEN = os.environ.get("KEKA_TOKEN", "").strip()
+KEKA_COOKIE = os.environ.get("KEKA_COOKIE", "").strip()
 
-GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
-GITHUB_REPO = os.environ.get("GITHUB_REPO", "Mourya-s/Hermes-Automation-analysis")
-GITHUB_BASE_BRANCH = os.environ.get("GITHUB_BASE_BRANCH", "main")
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"].strip()
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "Mourya-s/Hermes-Automation-analysis").strip()
+GITHUB_BASE_BRANCH = os.environ.get("GITHUB_BASE_BRANCH", "main").strip()
 
-DATABRICKS_HOST = os.environ.get("DATABRICKS_HOST", "https://dbc-9f188717-6180.cloud.databricks.com")
-DATABRICKS_TOKEN = os.environ.get("DATABRICKS_TOKEN", "")
+DATABRICKS_HOST = os.environ.get("DATABRICKS_HOST", "https://dbc-9f188717-6180.cloud.databricks.com").strip()
+DATABRICKS_TOKEN = os.environ.get("DATABRICKS_TOKEN", "").strip()
 DEFAULT_NOTEBOOK_PATH = os.environ.get(
     "DEFAULT_NOTEBOOK_PATH", "/Users/mourya04off@gmail.com/E-Commerce Medallion Pipeline"
 )
@@ -107,7 +107,7 @@ def keka_clock(action):
             return f"Clocked {action} successfully."
         if r.status_code == 401:
             return "Keka token expired (401) - update KEKA_TOKEN/KEKA_COOKIE env vars on Render."
-        return f"Keka clock-{action} failed ({r.status_code}): {r.text[:200]}"
+        return f"Keka clock-{action} failed (HTTP {r.status_code}). Check Render logs for details - not echoing the response body here for safety."
     except Exception as e:
         return f"Keka clock-{action} error: {e}"
 
