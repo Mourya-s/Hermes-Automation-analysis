@@ -433,6 +433,20 @@ def debug_last_chat_id():
     return JSONResponse(LAST_SEEN)
 
 
+@app.get("/debug-env-presence")
+def debug_env_presence():
+    # Never returns actual values - just whether each secret is set and its length.
+    return JSONResponse({
+        "TELEGRAM_BOT_TOKEN": len(TELEGRAM_TOKEN),
+        "KEKA_TOKEN": len(KEKA_TOKEN),
+        "KEKA_COOKIE": len(KEKA_COOKIE),
+        "GITHUB_TOKEN": len(GITHUB_TOKEN),
+        "DATABRICKS_TOKEN": len(DATABRICKS_TOKEN),
+        "WS_SHARED_SECRET": len(WS_SHARED_SECRET),
+        "AUTHORIZED_CHAT_ID": AUTHORIZED_CHAT_ID or "(unset - allows all)",
+    })
+
+
 @app.post("/webhook")
 async def webhook(request: Request):
     update = await request.json()
