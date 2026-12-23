@@ -48,6 +48,9 @@ TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 GH_API = "https://api.github.com"
 GH_H = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
 
+JOB_HEALTH_JOB_ID = int(os.environ.get("JOB_HEALTH_JOB_ID", "698128113020886"))
+JOB_HEALTH_CATALOG = os.environ.get("JOB_HEALTH_CATALOG", "hermes")
+
 HELP_TEXT = """Hermes cloud bot (Render) — pure-API commands, no laptop needed:
   clock in / clockin / ci
   clock out / clockout / co
@@ -56,6 +59,7 @@ HELP_TEXT = """Hermes cloud bot (Render) — pure-API commands, no laptop needed
   push notebook | <custom commit message>
   create pr
   create pr | <custom PR title>
+  job health      - Databricks job run history + table row counts (read-only)
   stop            - (no-op here; cloud bot has nothing to stop)
   help            - this menu
 
@@ -118,6 +122,90 @@ def keka_leave(reason):
     return (f"Leave request noted: '{reason}'. (Hook this up to the real Keka leave "
             f"endpoint + token the same way hermes_keka_api.py does locally if you "
             f"want this fully automated from the cloud bot too.)")
+
+
+# ---------- Databricks job health (read-only, stateless) ----------
+def dbx_get(path, **params):
+    h = {"Authorization": f"Bearer {DATABRICKS_TOKEN}"}
+    return requests.get(f"{DATABRICKS_HOST}{path}", headers=h, params=params, timeout=30)
+
+
+def dbx_post(path, body):
+    h = {"Authorization": f"Bearer {DATABRICKS_TOKEN}"}
+    return requests.post(f"{DATABRICKS_HOST}{path}", headers=h, json=body, timeout=30)
+
+
+def job_health():
+    if not DATABRICKS_TOKEN:
+        return "No Databricks token configured on the cloud bot."
+
+    lines = []
+
+    # 1. Job config
+    r = dbx_get("/api/2.2/jobs/get", job_id=JOB_HEALTH_JOB_ID)
+    if r.status_code != 200:
+        return f"Job health failed (HTTP {r.status_code}) fetching job config."
+    job = r.json()
+    cfg = job.get("settings", {})
+    name = cfg.get("name", "unknown")
+    compute = cfg.get("job_clusters") or cfg.get("compute") or []
+    compute_str = "serverless" if not compute else f"{len(compute)} cluster(s)"
+
+    # 2. Run history (last 10)
+    rr = dbx_get("/api/2.2/jobs/runs/list", job_id=JOB_HEALTH_JOB_ID, limit=10)
+    runs = rr.json().get("runs", []) if rr.status_code == 200 else []
+
+    durations, icons = [], []
+    for run in runs:
+        st = run.get("status", {}) or {}
+        code = (st.get("termination_details") or {}).get("code", st.get("state", "?"))
+        dur = (run.get("run_duration") or 0) / 1000
+        icon = "OK" if code == "SUCCESS" else ("RUN" if code in ("", "RUNNING", "PENDING") else "FAIL")
+        icons.append(icon)
+        if dur > 0:
+            durations.append(dur)
+
+    success_count = icons.count("OK")
+    success_rate = (success_count / len(icons) * 100) if icons else 0
+    avg_dur = sum(durations) / len(durations) if durations else 0
+
+    lines.append(f"JOB HEALTH - {name}")
+    lines.append(f"Compute: {compute_str}")
+    lines.append(f"Last {len(icons)} runs: {' '.join(icons) or 'no runs'}")
+    lines.append(f"Success rate: {success_rate:.0f}%  |  Avg duration: {avg_dur:.0f}s")
+    lines.append("")
+
+    # 3. Current table row counts (no delta - stateless, just a live snapshot)
+    wh_r = dbx_get("/api/2.0/sql/warehouses")
+    warehouses = wh_r.json().get("warehouses", []) if wh_r.status_code == 200 else []
+    wh = next((w for w in warehouses if w.get("state") == "RUNNING"), None) or (warehouses[0] if warehouses else None)
+
+    if wh:
+        wh_id = wh["id"]
+        tables_to_check = {
+            "bronze": ["customers", "orders", "order_items", "products"],
+            "silver": ["customers", "orders", "order_items", "products"],
+            "gold": ["dim_customers", "dim_products", "fact_orders", "fact_order_items"],
+        }
+        lines.append("Table row counts (live snapshot, no delta):")
+        for schema, tbls in tables_to_check.items():
+            for tbl in tbls:
+                full = f"{JOB_HEALTH_CATALOG}.{schema}.{tbl}"
+                try:
+                    q = dbx_post("/api/2.0/sql/statements", {
+                        "warehouse_id": wh_id,
+                        "statement": f"SELECT COUNT(*) as cnt FROM {full}",
+                        "wait_timeout": "20s",
+                    })
+                    row = (q.json().get("result", {}).get("data_array") or [[None]])[0]
+                    cnt = int(row[0]) if row and row[0] else 0
+                    lines.append(f"  {schema}.{tbl}: {cnt}")
+                except Exception as e:
+                    lines.append(f"  {schema}.{tbl}: error ({e})")
+    else:
+        lines.append("No SQL warehouse running - skipping table row counts.")
+
+    return "\n".join(lines)
 
 
 # ---------- GitHub push/PR ----------
@@ -290,6 +378,14 @@ def debug_telegram_check():
         return jsonify({"error": str(e)})
 
 
+LAST_SEEN = {"chat_id": None, "user_name": None, "text": None}
+
+
+@app.get("/debug-last-chat-id")
+def debug_last_chat_id():
+    return jsonify(LAST_SEEN)
+
+
 @app.post("/webhook")
 def webhook():
     update = request.get_json(force=True, silent=True) or {}
@@ -298,6 +394,9 @@ def webhook():
         chat_id = msg["chat"]["id"]
         user_name = msg["from"].get("first_name", "")
         text = msg["text"]
+        LAST_SEEN["chat_id"] = chat_id
+        LAST_SEEN["user_name"] = user_name
+        LAST_SEEN["text"] = text
         print(f"[{user_name}] {text}")
         try:
             handle_command(chat_id, user_name, text)
