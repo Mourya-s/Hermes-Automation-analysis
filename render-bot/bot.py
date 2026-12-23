@@ -72,22 +72,41 @@ def send_message(chat_id, text):
 
 
 # ---------- Keka ----------
+KEKA_CLOCK_URL = f"{KEKA_BASE_URL}/k/attendance/api/mytime/attendance/webclockin"
+
+
 def keka_headers():
-    h = {"Content-Type": "application/json"}
-    if KEKA_TOKEN:
-        h["Authorization"] = f"Bearer {KEKA_TOKEN}"
-    if KEKA_COOKIE:
-        h["Cookie"] = KEKA_COOKIE
-    return h
+    return {
+        "Authorization": f"Bearer {KEKA_TOKEN}",
+        "Content-Type": "application/json; charset=UTF-8",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": KEKA_BASE_URL,
+        "Referer": f"{KEKA_BASE_URL}/",
+        "x-requested-with": "XMLHttpRequest",
+        "Cookie": KEKA_COOKIE,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0",
+    }
 
 
 def keka_clock(action):
     # action: "in" or "out"
+    if not KEKA_TOKEN:
+        return "No Keka token configured on the cloud bot (expected - set KEKA_TOKEN/KEKA_COOKIE env vars if you want this to work here)."
+    punch_status = 0 if action == "in" else 1  # 0 = was clocked out (clock-in), 1 = was clocked in (clock-out)
+    payload = {
+        "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        "attendanceLogSource": 1,
+        "locationAddress": None,
+        "manualClockinType": 1,
+        "note": "",
+        "originalPunchStatus": punch_status,
+    }
     try:
-        r = requests.post(f"{KEKA_BASE_URL}/k/attendance/api/mytime/clock{action}",
-                           headers=keka_headers(), json={}, timeout=20)
+        r = requests.post(KEKA_CLOCK_URL, headers=keka_headers(), json=payload, timeout=20)
         if r.status_code == 200:
             return f"Clocked {action} successfully."
+        if r.status_code == 401:
+            return "Keka token expired (401) - update KEKA_TOKEN/KEKA_COOKIE env vars on Render."
         return f"Keka clock-{action} failed ({r.status_code}): {r.text[:200]}"
     except Exception as e:
         return f"Keka clock-{action} error: {e}"
