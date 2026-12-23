@@ -392,6 +392,20 @@ async def handle_message(chat_id, user_name, text):
             send_message(chat_id, "Cancelled.")
         return
 
+    cmd = text.strip().lower()
+
+    # Known-safe laptop-routed commands skip the confirmation gate,
+    # same as push notebook / create pr.
+    if cmd in ("job health obsdn", "job health obsidian"):
+        await forward_to_laptop(
+            chat_id, user_name,
+            "Run the Databricks job health check: "
+            "python hermes_databricks_health.py (default mode, job health/row counts). "
+            "This writes/updates the usual Obsidian note as it always does. "
+            "Then reply with a short summary of the results."
+        )
+        return
+
     if handle_pure_api_command(chat_id, user_name, text):
         return
 
