@@ -64,7 +64,8 @@ Pure-API (always available, no laptop needed):
   push notebook | <custom commit message>
   create pr
   create pr | <custom PR title>
-  job health      - Databricks job run history + table row counts (read-only)
+  job health      - Databricks job run history + table row counts (read-only, Telegram only)
+  job health OBSDN - same check, but run via your laptop + saved to Obsidian too
   whoami          - your Telegram chat_id
   stop            - (no-op here; cloud bot has nothing to queue/stop)
   help            - this menu
