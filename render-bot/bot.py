@@ -1,30 +1,30 @@
 """
-Hermes Render Bot — cloud-hosted Telegram bot for pure-API commands.
+Hermes Render Bot — cloud-hosted Telegram bot (hybrid architecture).
 
-Runs 24/7 on Render (Background Worker), independent of the laptop.
-Handles ONLY commands that need no browser/GUI:
+Pure-API commands run entirely on Render, no laptop needed:
   - Keka clock in/out/leave (HTTP API)
   - push notebook / push notebook | <message>  (Databricks export -> GitHub)
   - create pr / create pr | <title>
-  - help / stop
+  - job health (Databricks Jobs API + SQL Warehouse, read-only)
+  - help / whoami / stop
 
-Anything else (linkedin check, spark check, free-form databricks web tasks)
-gets queued as a ticket file committed into queue/pending/ in THIS repo via
-the GitHub Contents API, for the laptop-side Hermes cron job to pick up
-next time it's online. The laptop polls this repo's queue/pending folder
-in addition to its local hermes_queue/pending.
+Anything else is an "instruction" forwarded LIVE over a WebSocket to a local
+bridge script running on the laptop (hermes_ws_bridge.py), which triggers a
+fresh `hermes chat -q "<instruction>"` and replies to Telegram directly once
+done. No queue files, no polling, no cron: if the laptop's bridge isn't
+connected right now, the user gets an immediate "offline" reply instead.
 
-All secrets come from environment variables (set in the Render dashboard),
-never hardcoded.
+All secrets come from environment variables (set in the Render dashboard).
 """
 import base64
 import json
 import os
-import time
-import uuid
+import re
 from datetime import datetime
 
 import requests
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 KEKA_BASE_URL = os.environ.get("KEKA_BASE_URL", "https://diggibyte.keka.com").strip()
@@ -44,14 +44,19 @@ DEFAULT_NOTEBOOK_REPO_PATH = os.environ.get(
     "DEFAULT_NOTEBOOK_REPO_PATH", "notebooks/E-Commerce Medallion Pipeline.py"
 )
 
+JOB_HEALTH_JOB_ID = int(os.environ.get("JOB_HEALTH_JOB_ID", "698128113020886"))
+JOB_HEALTH_CATALOG = os.environ.get("JOB_HEALTH_CATALOG", "hermes")
+
+WS_SHARED_SECRET = os.environ.get("WS_SHARED_SECRET", "").strip()
+AUTHORIZED_CHAT_ID = os.environ.get("AUTHORIZED_CHAT_ID", "").strip()  # empty = allow all (not locked down yet)
+
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 GH_API = "https://api.github.com"
 GH_H = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
 
-JOB_HEALTH_JOB_ID = int(os.environ.get("JOB_HEALTH_JOB_ID", "698128113020886"))
-JOB_HEALTH_CATALOG = os.environ.get("JOB_HEALTH_CATALOG", "hermes")
+HELP_TEXT = """Hermes cloud bot (Render) - hybrid mode:
 
-HELP_TEXT = """Hermes cloud bot (Render) — pure-API commands, no laptop needed:
+Pure-API (always available, no laptop needed):
   clock in / clockin / ci
   clock out / clockout / co
   leave <reason>
@@ -60,12 +65,13 @@ HELP_TEXT = """Hermes cloud bot (Render) — pure-API commands, no laptop needed
   create pr
   create pr | <custom PR title>
   job health      - Databricks job run history + table row counts (read-only)
-  stop            - (no-op here; cloud bot has nothing to stop)
+  whoami          - your Telegram chat_id
+  stop            - (no-op here; cloud bot has nothing to queue/stop)
   help            - this menu
 
-Anything else (linkedin check, spark check, free-form Databricks-web tasks) is NOT
-available from this cloud bot — run those directly on your laptop (Harnessed-Worker
-box or local Hermes chat) when it's on."""
+Anything else is forwarded LIVE to your laptop (if its bridge is connected) and
+runs there via a fresh Hermes agent session. If your laptop isn't connected right
+now, you'll get an immediate "offline" reply instead - nothing gets queued."""
 
 
 def send_message(chat_id, text):
@@ -95,10 +101,9 @@ def keka_headers():
 
 
 def keka_clock(action):
-    # action: "in" or "out"
     if not KEKA_TOKEN:
-        return "No Keka token configured on the cloud bot (expected - set KEKA_TOKEN/KEKA_COOKIE env vars if you want this to work here)."
-    punch_status = 0 if action == "in" else 1  # 0 = was clocked out (clock-in), 1 = was clocked in (clock-out)
+        return "No Keka token configured on the cloud bot."
+    punch_status = 0 if action == "in" else 1
     payload = {
         "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z"),
         "attendanceLogSource": 1,
@@ -113,15 +118,15 @@ def keka_clock(action):
             return f"Clocked {action} successfully."
         if r.status_code == 401:
             return "Keka token expired (401) - update KEKA_TOKEN/KEKA_COOKIE env vars on Render."
-        return f"Keka clock-{action} failed (HTTP {r.status_code}). Check Render logs for details - not echoing the response body here for safety."
+        return f"Keka clock-{action} failed (HTTP {r.status_code}). Not echoing response body for safety."
     except Exception as e:
         return f"Keka clock-{action} error: {e}"
 
 
 def keka_leave(reason):
     return (f"Leave request noted: '{reason}'. (Hook this up to the real Keka leave "
-            f"endpoint + token the same way hermes_keka_api.py does locally if you "
-            f"want this fully automated from the cloud bot too.)")
+            f"endpoint the same way hermes_keka_api.py does locally if you want this "
+            f"fully automated from the cloud bot too.)")
 
 
 # ---------- Databricks job health (read-only, stateless) ----------
@@ -140,8 +145,6 @@ def job_health():
         return "No Databricks token configured on the cloud bot."
 
     lines = []
-
-    # 1. Job config
     r = dbx_get("/api/2.2/jobs/get", job_id=JOB_HEALTH_JOB_ID)
     if r.status_code != 200:
         return f"Job health failed (HTTP {r.status_code}) fetching job config."
@@ -151,7 +154,6 @@ def job_health():
     compute = cfg.get("job_clusters") or cfg.get("compute") or []
     compute_str = "serverless" if not compute else f"{len(compute)} cluster(s)"
 
-    # 2. Run history (last 10)
     rr = dbx_get("/api/2.2/jobs/runs/list", job_id=JOB_HEALTH_JOB_ID, limit=10)
     runs = rr.json().get("runs", []) if rr.status_code == 200 else []
 
@@ -175,7 +177,6 @@ def job_health():
     lines.append(f"Success rate: {success_rate:.0f}%  |  Avg duration: {avg_dur:.0f}s")
     lines.append("")
 
-    # 3. Current table row counts (no delta - stateless, just a live snapshot)
     wh_r = dbx_get("/api/2.0/sql/warehouses")
     warehouses = wh_r.json().get("warehouses", []) if wh_r.status_code == 200 else []
     wh = next((w for w in warehouses if w.get("state") == "RUNNING"), None) or (warehouses[0] if warehouses else None)
@@ -209,6 +210,16 @@ def job_health():
 
 
 # ---------- GitHub push/PR ----------
+def put_queue_file(path, content, message):
+    r_existing = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/contents/{path}", headers=GH_H,
+                               params={"ref": GITHUB_BASE_BRANCH})
+    body = {"message": message, "content": base64.b64encode(content.encode()).decode(),
+            "branch": GITHUB_BASE_BRANCH}
+    if r_existing.status_code == 200:
+        body["sha"] = r_existing.json()["sha"]
+    requests.put(f"{GH_API}/repos/{GITHUB_REPO}/contents/{path}", headers=GH_H, json=body)
+
+
 def github_push(commit_message, notebook_path=None, branch_name=None):
     notebook_path = notebook_path or DEFAULT_NOTEBOOK_PATH
     dbx_h = {"Authorization": f"Bearer {DATABRICKS_TOKEN}"}
@@ -222,7 +233,6 @@ def github_push(commit_message, notebook_path=None, branch_name=None):
         else f"notebooks/{notebook_name}.py"
 
     if not branch_name:
-        import re
         slug = re.sub(r"[^a-zA-Z0-9]+", "-", notebook_name.strip().lower()).strip("-") or "notebook"
         branch_name = f"notebook/{slug}"
 
@@ -250,7 +260,6 @@ def github_push(commit_message, notebook_path=None, branch_name=None):
     r_put = requests.put(f"{GH_API}/repos/{GITHUB_REPO}/contents/{repo_path}", headers=GH_H, json=body)
     r_put.raise_for_status()
 
-    # remember the last branch for `create pr` in a tiny state file in the repo queue
     put_queue_file("state/last_branch.json", json.dumps({"branch": branch_name}), "update last-pushed branch")
 
     return (f"Pushed to branch '{branch_name}' ({'new' if not branch_existed else 'existing'} branch).\n"
@@ -285,43 +294,52 @@ def github_create_pr(branch_name=None, title=None, body=None):
     return f"Failed ({r.status_code}): {r.text[:400]}"
 
 
-# ---------- Shared queue (repo-backed, for laptop-only tickets) ----------
-def put_queue_file(path, content, message):
-    r_existing = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/contents/{path}", headers=GH_H,
-                               params={"ref": GITHUB_BASE_BRANCH})
-    body = {"message": message, "content": base64.b64encode(content.encode()).decode(),
-            "branch": GITHUB_BASE_BRANCH}
-    if r_existing.status_code == 200:
-        body["sha"] = r_existing.json()["sha"]
-    requests.put(f"{GH_API}/repos/{GITHUB_REPO}/contents/{path}", headers=GH_H, json=body)
+# ---------- Hybrid WebSocket bridge state ----------
+CONNECTED_WS = None  # the laptop bridge's live WebSocket, or None if offline
+PENDING_CONFIRM = {}  # chat_id -> instruction text awaiting "yes"
+
+SENSITIVE_HINT = (
+    "This will run on your laptop with full tool access (files, browser, terminal).\n"
+    "Reply 'yes' to confirm, or anything else to cancel.\n\n"
+    "Instruction: {text}"
+)
 
 
 # ---------- Command handling ----------
-def handle_command(chat_id, user_name, text):
+def handle_pure_api_command(chat_id, user_name, text):
+    """Returns True if this was a recognized pure-API command (already handled)."""
     cmd = text.strip().lower()
 
     if cmd in ("help", "/help", "/start"):
         send_message(chat_id, HELP_TEXT)
-        return
+        return True
 
     if cmd in ("whoami", "my id", "/whoami"):
         send_message(chat_id, f"Your Telegram chat_id (== user id for DMs): {chat_id}")
-        return
+        return True
 
     if cmd in ("clock in", "clockin", "ci"):
         send_message(chat_id, keka_clock("in"))
-        return
+        return True
     if cmd in ("clock out", "clockout", "co"):
         send_message(chat_id, keka_clock("out"))
-        return
+        return True
     if cmd.startswith("leave "):
         send_message(chat_id, keka_leave(text[len("leave "):].strip()))
-        return
+        return True
+
+    if cmd in ("job health", "databricks health", "job status"):
+        send_message(chat_id, "Checking job health...")
+        try:
+            send_message(chat_id, job_health())
+        except Exception as e:
+            send_message(chat_id, f"Job health failed: {e}")
+        return True
 
     if cmd in ("stop", "stop it", "cancel", "cancel it", "stop ticket", "stop process"):
-        send_message(chat_id, "Nothing to stop from the cloud bot — it doesn't queue or run long tasks. "
+        send_message(chat_id, "Nothing to stop from the cloud bot - it doesn't queue or run long tasks. "
                                "If something's running on your laptop, use 'stop' there directly.")
-        return
+        return True
 
     if cmd.startswith("push notebook"):
         rest = text.strip()[len("push notebook"):].strip()
@@ -331,7 +349,7 @@ def handle_command(chat_id, user_name, text):
             send_message(chat_id, github_push(custom_msg))
         except Exception as e:
             send_message(chat_id, f"Push failed: {e}")
-        return
+        return True
 
     if cmd.startswith("create pr"):
         rest = text.strip()[len("create pr"):].strip()
@@ -341,41 +359,70 @@ def handle_command(chat_id, user_name, text):
             send_message(chat_id, github_create_pr(title=custom_title))
         except Exception as e:
             send_message(chat_id, f"PR creation failed: {e}")
+        return True
+
+    return False
+
+
+async def forward_to_laptop(chat_id, user_name, text):
+    global CONNECTED_WS
+    if CONNECTED_WS is None:
+        send_message(chat_id, "Your laptop is offline right now - this instruction was NOT run or saved anywhere.")
+        return
+    try:
+        await CONNECTED_WS.send_text(json.dumps({"chat_id": chat_id, "user": user_name, "text": text}))
+        send_message(chat_id, "Sent to your laptop - running now, I'll reply here when it's done.")
+    except Exception as e:
+        send_message(chat_id, f"Laptop appears to have just gone offline (send failed: {e}).")
+        CONNECTED_WS = None
+
+
+async def handle_message(chat_id, user_name, text):
+    # Authorization gate
+    if AUTHORIZED_CHAT_ID and str(chat_id) != AUTHORIZED_CHAT_ID:
+        send_message(chat_id, "Not authorized.")
         return
 
-    # Anything else needs a real browser/laptop — be honest, no silent queueing.
-    if cmd in ("check linkedin", "check post", "linkedin", "spark check", "spark analysis", "check spark", "spark"):
-        send_message(chat_id, "This needs your laptop (browser automation) — not available from the cloud bot. "
-                               "Run it locally via the Harnessed-Worker box or local Hermes chat when your laptop is on.")
+    # Confirmation flow for a pending sensitive (laptop) instruction
+    if chat_id in PENDING_CONFIRM:
+        pending_text = PENDING_CONFIRM.pop(chat_id)
+        if text.strip().lower() == "yes":
+            await forward_to_laptop(chat_id, user_name, pending_text)
+        else:
+            send_message(chat_id, "Cancelled.")
         return
 
-    # Free-form -> be honest, this prototype only demonstrates pure-API commands
-    send_message(chat_id, "This cloud bot only handles pure-API commands right now: clock in/out, leave, "
-                           "push notebook, create pr, stop, help. Anything else needs your laptop directly.")
+    if handle_pure_api_command(chat_id, user_name, text):
+        return
+
+    # Anything unrecognized -> treat as a laptop instruction, confirm first
+    clean_text = text.strip()
+    if clean_text.lower().startswith("ask>") or clean_text.lower().startswith("ask:"):
+        clean_text = clean_text[4:].strip()
+    PENDING_CONFIRM[chat_id] = clean_text
+    send_message(chat_id, SENSITIVE_HINT.format(text=clean_text))
 
 
-# ---------- Webhook mode (Flask) — for Render's free Web Service tier ----------
-from flask import Flask, request, jsonify
-
-app = Flask(__name__)
+# ---------- FastAPI app ----------
+app = FastAPI()
 
 
 @app.get("/")
 def health():
-    # Hit by UptimeRobot (or similar) every few minutes to keep the free
-    # Render instance from spinning down after 15 min of inactivity.
-    return jsonify({"status": "ok", "service": "hermes-render-bot", "time": datetime.now().isoformat()})
+    return JSONResponse({
+        "status": "ok", "service": "hermes-render-bot",
+        "time": datetime.now().isoformat(),
+        "laptop_connected": CONNECTED_WS is not None,
+    })
 
 
 @app.get("/debug-telegram-check")
 def debug_telegram_check():
-    # Temporary diagnostic endpoint - shows exactly what Telegram's getMe says
-    # about this bot token, without ever echoing the token itself.
     try:
         r = requests.get(f"{TG_API}/getMe", timeout=15)
-        return jsonify({"status_code": r.status_code, "body": r.json()})
+        return JSONResponse({"status_code": r.status_code, "body": r.json()})
     except Exception as e:
-        return jsonify({"error": str(e)})
+        return JSONResponse({"error": str(e)})
 
 
 LAST_SEEN = {"chat_id": None, "user_name": None, "text": None}
@@ -383,12 +430,12 @@ LAST_SEEN = {"chat_id": None, "user_name": None, "text": None}
 
 @app.get("/debug-last-chat-id")
 def debug_last_chat_id():
-    return jsonify(LAST_SEEN)
+    return JSONResponse(LAST_SEEN)
 
 
 @app.post("/webhook")
-def webhook():
-    update = request.get_json(force=True, silent=True) or {}
+async def webhook(request: Request):
+    update = await request.json()
     msg = update.get("message")
     if msg and "text" in msg:
         chat_id = msg["chat"]["id"]
@@ -399,13 +446,32 @@ def webhook():
         LAST_SEEN["text"] = text
         print(f"[{user_name}] {text}")
         try:
-            handle_command(chat_id, user_name, text)
+            await handle_message(chat_id, user_name, text)
         except Exception as e:
             send_message(chat_id, f"Error handling command: {e}")
-    return jsonify({"ok": True})
+    return JSONResponse({"ok": True})
 
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    print(f"Hermes Render bot (webhook mode) starting on port {port}")
-    app.run(host="0.0.0.0", port=port)
+@app.websocket("/agent-ws")
+async def agent_ws(websocket: WebSocket):
+    global CONNECTED_WS
+    await websocket.accept()
+    try:
+        auth_msg = await websocket.receive_text()
+        if not WS_SHARED_SECRET or auth_msg != WS_SHARED_SECRET:
+            await websocket.close(code=4001)
+            print("Bridge auth failed")
+            return
+        CONNECTED_WS = websocket
+        print("Laptop bridge connected")
+        while True:
+            msg = await websocket.receive_text()
+            print("bridge says:", msg[:200])
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print("agent_ws error:", e)
+    finally:
+        if CONNECTED_WS is websocket:
+            CONNECTED_WS = None
+        print("Laptop bridge disconnected")
