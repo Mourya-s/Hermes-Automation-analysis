@@ -64,15 +64,20 @@ Pure-API (always available, no laptop needed):
   push notebook | <custom commit message>
   create pr
   create pr | <custom PR title>
-  job health      - Databricks job run history + table row counts (read-only, Telegram only)
-  job health OBSDN - same check, but run via your laptop + saved to Obsidian too
+  job health      - Databricks job run history + table row counts (read-only)
   whoami          - your Telegram chat_id
   stop            - (no-op here; cloud bot has nothing to queue/stop)
   help            - this menu
 
+Add " OBSDN" to the end of ANY request to route it to your laptop and save the
+result to Obsidian, same as the local scripts always have - e.g.
+"job health OBSDN", "spark check OBSDN", "table health OBSDN", "review notebook
+X OBSDN". Skips the confirmation prompt (it's an explicit, known-safe signal).
+
 Anything else is forwarded LIVE to your laptop (if its bridge is connected) and
-runs there via a fresh Hermes agent session. If your laptop isn't connected right
-now, you'll get an immediate "offline" reply instead - nothing gets queued."""
+runs there via a fresh Hermes agent session, after you confirm with 'yes'. If
+your laptop isn't connected right now, you'll get an immediate "offline" reply
+instead - nothing gets queued."""
 
 
 def send_message(chat_id, text):
@@ -395,17 +400,22 @@ async def handle_message(chat_id, user_name, text):
 
     cmd = text.strip().lower()
 
-    # Known-safe laptop-routed commands skip the confirmation gate,
-    # same as push notebook / create pr.
-    if cmd in ("job health obsdn", "job health obsidian"):
-        await forward_to_laptop(
-            chat_id, user_name,
-            "Run the Databricks job health check: "
-            "python hermes_databricks_health.py (default mode, job health/row counts). "
-            "This writes/updates the usual Obsidian note as it always does. "
-            "Then reply with a short summary of the results."
-        )
-        return
+    # General rule: any command ending in " obsdn"/" obsidian" is a known-safe
+    # laptop-routed request that must save its result to Obsidian - skips the
+    # confirmation gate (explicit deliberate suffix, not arbitrary free text).
+    # Works for job health, spark check, table health, notebook review, etc.
+    OBSDN_SUFFIXES = (" obsdn", " obsidian")
+    for suf in OBSDN_SUFFIXES:
+        if cmd.endswith(suf):
+            base_instruction = text.strip()[: -len(suf)].strip()
+            await forward_to_laptop(
+                chat_id, user_name,
+                f"{base_instruction}. Use the existing local Hermes scripts/automation for this "
+                f"(e.g. hermes_databricks_health.py, the Spark UI analyzer, etc. - whichever already "
+                f"does this task) so the result is saved to Obsidian the same way it normally is. "
+                f"Then reply with a short summary of the results."
+            )
+            return
 
     if handle_pure_api_command(chat_id, user_name, text):
         return
