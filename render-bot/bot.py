@@ -56,11 +56,12 @@ HELP_TEXT = """Hermes cloud bot (Render) — pure-API commands, no laptop needed
   push notebook | <custom commit message>
   create pr
   create pr | <custom PR title>
-  stop            - clear pending laptop-side tickets (sets abort flag in queue repo)
+  stop            - (no-op here; cloud bot has nothing to stop)
   help            - this menu
 
-Anything else (linkedin check, spark check, free-form Databricks-web tasks) gets
-queued for your laptop and only runs once it's online."""
+Anything else (linkedin check, spark check, free-form Databricks-web tasks) is NOT
+available from this cloud bot — run those directly on your laptop (Harnessed-Worker
+box or local Hermes chat) when it's on."""
 
 
 def send_message(chat_id, text):
@@ -186,21 +187,6 @@ def put_queue_file(path, content, message):
     requests.put(f"{GH_API}/repos/{GITHUB_REPO}/contents/{path}", headers=GH_H, json=body)
 
 
-def queue_for_laptop(chat_id, user_name, action, text):
-    tid = uuid.uuid4().hex[:8]
-    ticket = {
-        "id": tid, "action": action, "chat_id": chat_id, "user": user_name,
-        "text": text, "requested_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    put_queue_file(f"queue/pending/{tid}.json", json.dumps(ticket, indent=2),
-                    f"queue ticket {tid} ({action})")
-    return tid
-
-
-def set_stop_flag():
-    put_queue_file("queue/STOP_REQUESTED", datetime.now().isoformat(), "stop requested")
-
-
 # ---------- Command handling ----------
 def handle_command(chat_id, user_name, text):
     cmd = text.strip().lower()
@@ -220,8 +206,8 @@ def handle_command(chat_id, user_name, text):
         return
 
     if cmd in ("stop", "stop it", "cancel", "cancel it", "stop ticket", "stop process"):
-        set_stop_flag()
-        send_message(chat_id, "Stop flag set — the laptop will clear pending tickets next time it checks in.")
+        send_message(chat_id, "Nothing to stop from the cloud bot — it doesn't queue or run long tasks. "
+                               "If something's running on your laptop, use 'stop' there directly.")
         return
 
     if cmd.startswith("push notebook"):
@@ -244,16 +230,15 @@ def handle_command(chat_id, user_name, text):
             send_message(chat_id, f"PR creation failed: {e}")
         return
 
-    # Anything else that needs a real browser/laptop -> queue it
+    # Anything else needs a real browser/laptop — be honest, no silent queueing.
     if cmd in ("check linkedin", "check post", "linkedin", "spark check", "spark analysis", "check spark", "spark"):
-        action = "linkedin_check" if "linkedin" in cmd else "spark_analysis"
-        tid = queue_for_laptop(chat_id, user_name, action, text)
-        send_message(chat_id, f"Queued for your laptop (ticket {tid}) — will run next time it's online.")
+        send_message(chat_id, "This needs your laptop (browser automation) — not available from the cloud bot. "
+                               "Run it locally via the Harnessed-Worker box or local Hermes chat when your laptop is on.")
         return
 
-    # Free-form -> queue as a generic databricks/ask task for the laptop
-    tid = queue_for_laptop(chat_id, user_name, "ask", text)
-    send_message(chat_id, f"That needs your laptop — queued (ticket {tid}), will run once it's online.")
+    # Free-form -> be honest, this prototype only demonstrates pure-API commands
+    send_message(chat_id, "This cloud bot only handles pure-API commands right now: clock in/out, leave, "
+                           "push notebook, create pr, stop, help. Anything else needs your laptop directly.")
 
 
 # ---------- Webhook mode (Flask) — for Render's free Web Service tier ----------
