@@ -195,6 +195,10 @@ def handle_command(chat_id, user_name, text):
         send_message(chat_id, HELP_TEXT)
         return
 
+    if cmd in ("whoami", "my id", "/whoami"):
+        send_message(chat_id, f"Your Telegram chat_id (== user id for DMs): {chat_id}")
+        return
+
     if cmd in ("clock in", "clockin", "ci"):
         send_message(chat_id, keka_clock("in"))
         return
