@@ -1,0 +1,288 @@
+"""
+Hermes Render Bot — cloud-hosted Telegram bot for pure-API commands.
+
+Runs 24/7 on Render (Background Worker), independent of the laptop.
+Handles ONLY commands that need no browser/GUI:
+  - Keka clock in/out/leave (HTTP API)
+  - push notebook / push notebook | <message>  (Databricks export -> GitHub)
+  - create pr / create pr | <title>
+  - help / stop
+
+Anything else (linkedin check, spark check, free-form databricks web tasks)
+gets queued as a ticket file committed into queue/pending/ in THIS repo via
+the GitHub Contents API, for the laptop-side Hermes cron job to pick up
+next time it's online. The laptop polls this repo's queue/pending folder
+in addition to its local hermes_queue/pending.
+
+All secrets come from environment variables (set in the Render dashboard),
+never hardcoded.
+"""
+import base64
+import json
+import os
+import time
+import uuid
+from datetime import datetime
+
+import requests
+
+TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+KEKA_BASE_URL = os.environ.get("KEKA_BASE_URL", "https://diggibyte.keka.com")
+KEKA_TOKEN = os.environ.get("KEKA_TOKEN", "")
+KEKA_COOKIE = os.environ.get("KEKA_COOKIE", "")
+
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "Mourya-s/Hermes-Automation-analysis")
+GITHUB_BASE_BRANCH = os.environ.get("GITHUB_BASE_BRANCH", "main")
+
+DATABRICKS_HOST = os.environ.get("DATABRICKS_HOST", "https://dbc-9f188717-6180.cloud.databricks.com")
+DATABRICKS_TOKEN = os.environ.get("DATABRICKS_TOKEN", "")
+DEFAULT_NOTEBOOK_PATH = os.environ.get(
+    "DEFAULT_NOTEBOOK_PATH", "/Users/mourya04off@gmail.com/E-Commerce Medallion Pipeline"
+)
+DEFAULT_NOTEBOOK_REPO_PATH = os.environ.get(
+    "DEFAULT_NOTEBOOK_REPO_PATH", "notebooks/E-Commerce Medallion Pipeline.py"
+)
+
+TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+GH_API = "https://api.github.com"
+GH_H = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
+
+HELP_TEXT = """Hermes cloud bot (Render) — pure-API commands, no laptop needed:
+  clock in / clockin / ci
+  clock out / clockout / co
+  leave <reason>
+  push notebook
+  push notebook | <custom commit message>
+  create pr
+  create pr | <custom PR title>
+  stop            - clear pending laptop-side tickets (sets abort flag in queue repo)
+  help            - this menu
+
+Anything else (linkedin check, spark check, free-form Databricks-web tasks) gets
+queued for your laptop and only runs once it's online."""
+
+
+def send_message(chat_id, text):
+    try:
+        requests.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text[:4000]}, timeout=15)
+    except Exception as e:
+        print("send_message failed:", e)
+
+
+# ---------- Keka ----------
+def keka_headers():
+    h = {"Content-Type": "application/json"}
+    if KEKA_TOKEN:
+        h["Authorization"] = f"Bearer {KEKA_TOKEN}"
+    if KEKA_COOKIE:
+        h["Cookie"] = KEKA_COOKIE
+    return h
+
+
+def keka_clock(action):
+    # action: "in" or "out"
+    try:
+        r = requests.post(f"{KEKA_BASE_URL}/k/attendance/api/mytime/clock{action}",
+                           headers=keka_headers(), json={}, timeout=20)
+        if r.status_code == 200:
+            return f"Clocked {action} successfully."
+        return f"Keka clock-{action} failed ({r.status_code}): {r.text[:200]}"
+    except Exception as e:
+        return f"Keka clock-{action} error: {e}"
+
+
+def keka_leave(reason):
+    return (f"Leave request noted: '{reason}'. (Hook this up to the real Keka leave "
+            f"endpoint + token the same way hermes_keka_api.py does locally if you "
+            f"want this fully automated from the cloud bot too.)")
+
+
+# ---------- GitHub push/PR ----------
+def github_push(commit_message, notebook_path=None, branch_name=None):
+    notebook_path = notebook_path or DEFAULT_NOTEBOOK_PATH
+    dbx_h = {"Authorization": f"Bearer {DATABRICKS_TOKEN}"}
+    r = requests.get(f"{DATABRICKS_HOST}/api/2.0/workspace/export", headers=dbx_h,
+                      params={"path": notebook_path, "format": "SOURCE"}, timeout=30)
+    r.raise_for_status()
+    source = base64.b64decode(r.json()["content"]).decode("utf-8")
+
+    notebook_name = notebook_path.rstrip("/").split("/")[-1]
+    repo_path = DEFAULT_NOTEBOOK_REPO_PATH if notebook_path == DEFAULT_NOTEBOOK_PATH \
+        else f"notebooks/{notebook_name}.py"
+
+    if not branch_name:
+        import re
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", notebook_name.strip().lower()).strip("-") or "notebook"
+        branch_name = f"notebook/{slug}"
+
+    if not commit_message:
+        commit_message = f"Update {notebook_name} from Databricks ({datetime.now():%Y-%m-%d %H:%M})"
+
+    r = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/git/ref/heads/{branch_name}", headers=GH_H)
+    branch_existed = r.status_code == 200
+    if not branch_existed:
+        r_base = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/git/ref/heads/{GITHUB_BASE_BRANCH}", headers=GH_H)
+        r_base.raise_for_status()
+        base_sha = r_base.json()["object"]["sha"]
+        requests.post(f"{GH_API}/repos/{GITHUB_REPO}/git/refs", headers=GH_H, json={
+            "ref": f"refs/heads/{branch_name}", "sha": base_sha
+        }).raise_for_status()
+
+    r_existing = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/contents/{repo_path}", headers=GH_H,
+                               params={"ref": branch_name})
+    existing_sha = r_existing.json().get("sha") if r_existing.status_code == 200 else None
+
+    body = {"message": commit_message, "content": base64.b64encode(source.encode()).decode(), "branch": branch_name}
+    if existing_sha:
+        body["sha"] = existing_sha
+
+    r_put = requests.put(f"{GH_API}/repos/{GITHUB_REPO}/contents/{repo_path}", headers=GH_H, json=body)
+    r_put.raise_for_status()
+
+    # remember the last branch for `create pr` in a tiny state file in the repo queue
+    put_queue_file("state/last_branch.json", json.dumps({"branch": branch_name}), "update last-pushed branch")
+
+    return (f"Pushed to branch '{branch_name}' ({'new' if not branch_existed else 'existing'} branch).\n"
+            f"File: {repo_path}\nCompare: https://github.com/{GITHUB_REPO}/compare/{GITHUB_BASE_BRANCH}...{branch_name}")
+
+
+def github_create_pr(branch_name=None, title=None, body=None):
+    if not branch_name:
+        r = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/contents/state/last_branch.json", headers=GH_H,
+                          params={"ref": GITHUB_BASE_BRANCH})
+        if r.status_code != 200:
+            return "No branch given and no previous push found. Push something first, or pass a branch name."
+        content = base64.b64decode(r.json()["content"]).decode()
+        branch_name = json.loads(content)["branch"]
+
+    title = title or f"Update from {branch_name}"
+    body = body or "Pushed via Hermes Render bot (Databricks export + GitHub REST API)."
+
+    r = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/pulls", headers=GH_H,
+                      params={"head": f"{GITHUB_REPO.split('/')[0]}:{branch_name}", "state": "open"})
+    existing = r.json() if r.status_code == 200 else []
+    if existing:
+        pr = existing[0]
+        return f"PR already open: #{pr['number']} {pr['html_url']}"
+
+    r = requests.post(f"{GH_API}/repos/{GITHUB_REPO}/pulls", headers=GH_H, json={
+        "title": title, "head": branch_name, "base": GITHUB_BASE_BRANCH, "body": body
+    })
+    if r.status_code == 201:
+        pr = r.json()
+        return f"PR #{pr['number']} created: {pr['html_url']}"
+    return f"Failed ({r.status_code}): {r.text[:400]}"
+
+
+# ---------- Shared queue (repo-backed, for laptop-only tickets) ----------
+def put_queue_file(path, content, message):
+    r_existing = requests.get(f"{GH_API}/repos/{GITHUB_REPO}/contents/{path}", headers=GH_H,
+                               params={"ref": GITHUB_BASE_BRANCH})
+    body = {"message": message, "content": base64.b64encode(content.encode()).decode(),
+            "branch": GITHUB_BASE_BRANCH}
+    if r_existing.status_code == 200:
+        body["sha"] = r_existing.json()["sha"]
+    requests.put(f"{GH_API}/repos/{GITHUB_REPO}/contents/{path}", headers=GH_H, json=body)
+
+
+def queue_for_laptop(chat_id, user_name, action, text):
+    tid = uuid.uuid4().hex[:8]
+    ticket = {
+        "id": tid, "action": action, "chat_id": chat_id, "user": user_name,
+        "text": text, "requested_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    put_queue_file(f"queue/pending/{tid}.json", json.dumps(ticket, indent=2),
+                    f"queue ticket {tid} ({action})")
+    return tid
+
+
+def set_stop_flag():
+    put_queue_file("queue/STOP_REQUESTED", datetime.now().isoformat(), "stop requested")
+
+
+# ---------- Command handling ----------
+def handle_command(chat_id, user_name, text):
+    cmd = text.strip().lower()
+
+    if cmd in ("help", "/help", "/start"):
+        send_message(chat_id, HELP_TEXT)
+        return
+
+    if cmd in ("clock in", "clockin", "ci"):
+        send_message(chat_id, keka_clock("in"))
+        return
+    if cmd in ("clock out", "clockout", "co"):
+        send_message(chat_id, keka_clock("out"))
+        return
+    if cmd.startswith("leave "):
+        send_message(chat_id, keka_leave(text[len("leave "):].strip()))
+        return
+
+    if cmd in ("stop", "stop it", "cancel", "cancel it", "stop ticket", "stop process"):
+        set_stop_flag()
+        send_message(chat_id, "Stop flag set — the laptop will clear pending tickets next time it checks in.")
+        return
+
+    if cmd.startswith("push notebook"):
+        rest = text.strip()[len("push notebook"):].strip()
+        custom_msg = rest[1:].strip() if rest.startswith("|") else None
+        send_message(chat_id, "Pushing notebook to GitHub...")
+        try:
+            send_message(chat_id, github_push(custom_msg))
+        except Exception as e:
+            send_message(chat_id, f"Push failed: {e}")
+        return
+
+    if cmd.startswith("create pr"):
+        rest = text.strip()[len("create pr"):].strip()
+        custom_title = rest[1:].strip() if rest.startswith("|") else None
+        send_message(chat_id, "Creating PR...")
+        try:
+            send_message(chat_id, github_create_pr(title=custom_title))
+        except Exception as e:
+            send_message(chat_id, f"PR creation failed: {e}")
+        return
+
+    # Anything else that needs a real browser/laptop -> queue it
+    if cmd in ("check linkedin", "check post", "linkedin", "spark check", "spark analysis", "check spark", "spark"):
+        action = "linkedin_check" if "linkedin" in cmd else "spark_analysis"
+        tid = queue_for_laptop(chat_id, user_name, action, text)
+        send_message(chat_id, f"Queued for your laptop (ticket {tid}) — will run next time it's online.")
+        return
+
+    # Free-form -> queue as a generic databricks/ask task for the laptop
+    tid = queue_for_laptop(chat_id, user_name, "ask", text)
+    send_message(chat_id, f"That needs your laptop — queued (ticket {tid}), will run once it's online.")
+
+
+def main():
+    print("Hermes Render bot started.")
+    offset = None
+    while True:
+        try:
+            params = {"timeout": 30}
+            if offset is not None:
+                params["offset"] = offset
+            r = requests.get(f"{TG_API}/getUpdates", params=params, timeout=40)
+            data = r.json()
+            for update in data.get("result", []):
+                offset = update["update_id"] + 1
+                msg = update.get("message")
+                if not msg or "text" not in msg:
+                    continue
+                chat_id = msg["chat"]["id"]
+                user_name = msg["from"].get("first_name", "")
+                text = msg["text"]
+                print(f"[{user_name}] {text}")
+                try:
+                    handle_command(chat_id, user_name, text)
+                except Exception as e:
+                    send_message(chat_id, f"Error handling command: {e}")
+        except Exception as e:
+            print("poll loop error:", e)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
